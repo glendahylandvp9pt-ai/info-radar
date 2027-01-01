@@ -344,6 +344,15 @@ def refresh():
             except Exception as e:
                 sections.append({"id": sid, "name": name, "home": home, "items": [], "note": "",
                                  "error": f"{type(e).__name__}: {e}"[:160]})
+        # stale-while-error: 某源本轮失败但上轮有数据时保留旧条目并标注，避免整段空白
+        with lock:
+            old = {s["id"]: s for s in state["sections"]}
+        for s in sections:
+            o = old.get(s["id"])
+            if s["error"] and o and o["items"]:
+                s["items"] = o["items"]
+                s["note"] = (s["note"] + " " if s["note"] else "") + f"⚠本轮抓取失败({s['error'][:60]})，显示上轮数据"
+                s["error"] = ""
         with lock:
             state.update(at=time.time(), sections=sections)
     finally:
