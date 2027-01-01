@@ -74,9 +74,17 @@ def similar(a, b):
 # ---------- 各信源 ----------
 def src_aihot():
     actor = os.environ.get("AIHOT_ACTOR", "").strip()
-    ua = f"aihot-skill/2.0.0 aihot-actor/{actor}" if actor else UA["User-Agent"]
-    t = get("https://aihot.news/api/v1/agent/latest",
-            {"Accept-Encoding": "gzip", "User-Agent": ua}).decode(errors="ignore")
+    uas = [f"aihot-skill/2.0.0 aihot-actor/{actor}" if actor else UA["User-Agent"], UA["User-Agent"]]
+    last = None
+    for attempt in range(3):
+        try:
+            t = get("https://aihot.news/api/v1/agent/latest",
+                    {"Accept-Encoding": "gzip", "User-Agent": uas[attempt % len(uas)]}).decode(errors="ignore")
+            break
+        except Exception as e:
+            last = e; time.sleep(2 + attempt * 3)
+    else:
+        raise last
     items = []
     for m in re.finditer(r"^\d+\. \[([^\]]+)\]\((https?://[^)]+)\)", t, re.M):
         items.append(item(m.group(1), m.group(2)))
@@ -96,13 +104,21 @@ def src_hotnav():
     sites.sort(key=lambda s: s.get("heat", 0), reverse=True)
     return [item(s["name"], s["url"], f"heat={s.get('heat')} {(s.get('desc') or '')[:60]}") for s in sites[:10]]
 
+_stars_cache = {"at": 0, "items": []}
 def src_stars():
     user = os.environ.get("GITHUB_USER", "").strip()
     if not user:
         raise RuntimeError("未配置 GITHUB_USER")
-    data = json.loads(get(f"https://api.github.com/users/{user}/starred?per_page=10&sort=created&direction=desc",
-                          {"Accept": "application/vnd.github+json"}))
-    return [item(r["full_name"], r["html_url"], (r.get("description") or "")[:70]) for r in data]
+    if _stars_cache["items"] and time.time() - _stars_cache["at"] < 21600:  # 6小时缓存,避GitHub未授权限流
+        return _stars_cache["items"]
+    headers = {"Accept": "application/vnd.github+json"}
+    tok = os.environ.get("GITHUB_TOKEN", "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    data = json.loads(get(f"https://api.github.com/users/{user}/starred?per_page=10&sort=created&direction=desc", headers))
+    items = [item(r["full_name"], r["html_url"], (r.get("description") or "")[:70]) for r in data]
+    _stars_cache.update(at=time.time(), items=items)
+    return items
 
 def src_itc():
     h = get("https://open.itc.cn/github/trend/repos?trendType=0",
@@ -353,6 +369,13 @@ def refresh():
                 s["items"] = o["items"]
                 s["note"] = (s["note"] + " " if s["note"] else "") + f"⚠本轮抓取失败({s['error'][:60]})，显示上轮数据"
                 s["error"] = ""
+        interest = re.compile(r"免费|开源|限免|额度|API|Agent|模型发布|computer use|Skydive|SkyCUA|网关|注册", re.I)
+        with lock:
+            prev_titles = {i["title"] for s in state["sections"] for i in s["items"]}
+        for s in sections:
+            for i in s["items"]:
+                i["new"] = bool(prev_titles) and i["title"] not in prev_titles
+                i["score"] = (3 if i["grade"] == "S" else 2 if i["grade"] == "A" else 1) + (2 if interest.search(i["title"]) else 0)
         with lock:
             state.update(at=time.time(), sections=sections)
     finally:
@@ -377,11 +400,21 @@ def render():
     total = sum(len(s["items"]) for s in state["sections"])
     ok = sum(1 for s in state["sections"] if not s["error"])
     cards = []
+    picks = sorted([dict(i, src=s["name"]) for s in state["sections"] for i in s["items"] if i.get("score", 0) >= 4],
+                   key=lambda i: -i.get("score", 0))[:12]
+    if picks:
+        rows = "".join(
+            f'<li data-g="{i["grade"]}"><span class="badge g{i["grade"]}">{i["grade"]}</span>'
+            f'{"<span class=\"new\">NEW</span>" if i.get("new") else ""}'
+            f'<a href="{esc(i["url"])}" target="_blank" rel="noopener">{esc(i["title"])}</a>'
+            f'<span class="meta">{esc(i["src"])}</span></li>' for i in picks)
+        cards.append(f'<section class="card pick"><h2>⭐ 精选速览<span class="count">{len(picks)}</span></h2><ul>{rows}</ul></section>')
     for s in state["sections"]:
         rows = []
         for i in s["items"]:
             meta = f'<span class="meta">{esc(i["meta"])}</span>' if i["meta"] else ""
             rows.append(f'<li data-g="{i["grade"]}"><span class="badge g{i["grade"]}">{i["grade"]}</span>'
+                        f'{"<span class=\"new\">NEW</span>" if i.get("new") else ""}'
                         f'<a href="{esc(i["url"])}" target="_blank" rel="noopener">{esc(i["title"])}</a>{meta}</li>')
         body = "".join(rows) if rows else f'<p class="err">{esc(s["error"] or "暂无条目")}</p>'
         note = f'<p class="note">{esc(s["note"])}</p>' if s["note"] else ""
@@ -417,6 +450,7 @@ function flt(){{var q=document.getElementById('q').value.toLowerCase();
 document.querySelectorAll('li').forEach(function(li){{li.style.display=li.textContent.toLowerCase().includes(q)?'':'none'}})}}
 function ref(){{fetch('/refresh',{{method:'POST'}}).then(function(){{setTimeout(function(){{location.reload()}},15000)}});
 alert('已触发刷新，约15秒后自动重载')}}
+setTimeout(function(){{location.reload()}},1800000)
 </script></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
@@ -459,6 +493,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code, ctype, body, headers=None):
         data = body.encode() if isinstance(body, str) else body
+        headers = dict(headers or {})
+        if len(data) > 2048 and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            data = gzip.compress(data)
+            headers["Content-Encoding"] = "gzip"
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
