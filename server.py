@@ -72,7 +72,21 @@ def similar(a, b):
     return bool(ta and tb) and len(ta & tb) / max(1, min(len(ta), len(tb))) >= 0.55
 
 # ---------- 各信源 ----------
+_pushed = {"aihot": {"at": 0, "items": []}}
 def src_aihot():
+    pushed = _pushed["aihot"]
+    if pushed["items"] and time.time() - pushed["at"] < 10800:
+        return pushed["items"]
+    relay = os.environ.get("AIHOT_RELAY_URL", "").strip()
+    if relay:
+        try:
+            t = get(relay, {"Accept-Encoding": "gzip"}).decode(errors="ignore")
+            items = [item(m.group(1), m.group(2)) for m in
+                     re.finditer(r"^\d+\. \[([^\]]+)\]\((https?://[^)]+)\)", t, re.M)]
+            if items:
+                return items[:10]
+        except Exception:
+            pass
     actor = os.environ.get("AIHOT_ACTOR", "").strip()
     uas = [f"aihot-skill/2.0.0 aihot-actor/{actor}" if actor else UA["User-Agent"], UA["User-Agent"]]
     last = None
@@ -485,6 +499,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
+        if u.path == "/ingest/aihot" and self._auth_ok(qs):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length) or b"{}")
+                items = [item(i.get("title", ""), i.get("url", ""), i.get("meta", ""))
+                         for i in payload.get("items", []) if i.get("title")][:15]
+                if not items:
+                    return self._send(400, "text/plain", "no items")
+                _pushed["aihot"] = {"at": time.time(), "items": items}
+                with lock:
+                    for s in state["sections"]:
+                        if s["id"] == "aihot":
+                            s["items"] = items; s["error"] = ""
+                            s["note"] = "经节点池推送 " + datetime.datetime.now().strftime("%H:%M")
+                return self._send(200, "text/plain", f"ok {len(items)}")
+            except Exception as e:
+                return self._send(400, "text/plain", f"bad payload {type(e).__name__}")
         if u.path == "/refresh" and self._auth_ok(qs):
             if time.time() - state["at"] > 300:   # 5分钟冷却，防刷额度
                 threading.Thread(target=refresh, daemon=True).start()
